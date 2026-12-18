@@ -5668,6 +5668,9 @@ func (builder *QueryBuilder) matchRegularIndexOnlyScanWithLeadingFilter(
 		if !builder.regularIndexRangeFunctionsUsable(idxDef, node.TableDef, firstFn, secondFn, allowUnsafeRange) {
 			return nil, false
 		}
+		if (filterType == RangeIndexCondition || isRangeOp(firstFn)) && shouldSkipSmallTableBroadRangeByStats(node) {
+			return nil, false
+		}
 	}
 	numKeyParts := numParts
 	if !idxDef.Unique {
@@ -6199,10 +6202,25 @@ func (builder *QueryBuilder) regularIndexRangeFunctionsUsableAtPart(
 }
 
 func shouldSkipLargeRangeIndexByStats(node *plan.Node) bool {
+	if shouldSkipSmallTableBroadRangeByStats(node) {
+		return true
+	}
 	if node == nil || node.Stats == nil || node.Stats.TableCnt < 50000 {
 		return false
 	}
 	return node.Stats.Selectivity >= InFilterSelectivityLimit || node.Stats.Outcnt >= float64(InFilterCardLimitNonPK)
+}
+
+// shouldSkipSmallTableBroadRangeByStats reports whether a range filter on a
+// table under 50k rows should not use a regular index. Small tables keep the
+// index shortcut only while statistics are unknown. With real statistics, a
+// range that keeps InFilterSelectivityLimit or more of the rows reads at least
+// as much through the index as through the table.
+func shouldSkipSmallTableBroadRangeByStats(node *plan.Node) bool {
+	if node == nil || node.Stats == nil || node.Stats.TableCnt >= 50000 {
+		return false
+	}
+	return hasKnownScanCardinality(node.Stats) && node.Stats.Selectivity >= InFilterSelectivityLimit
 }
 
 // hasUnsafeRangeOp returns true if fn (or any OR arm within it) uses <= or >

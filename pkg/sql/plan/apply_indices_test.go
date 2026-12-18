@@ -12225,3 +12225,74 @@ func TestBloomProbeRows(t *testing.T) {
 		})
 	}
 }
+
+// A table under 50k rows with real statistics must not take a regular index
+// range scan for a filter that keeps most of its rows. With unknown (default)
+// statistics the small-table shortcut still applies.
+func TestSmallTableBroadRangeSkipsRegularIndex(t *testing.T) {
+	run := func(t *testing.T, stats *planpb.Stats, selectivity float64, filters ...*planpb.Expr) bool {
+		t.Helper()
+		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		ctx := NewBindContext(builder, nil)
+		bindTag := builder.genNewBindTag()
+		idxDef := &planpb.IndexDef{
+			IndexName:      "idx_price",
+			IndexAlgo:      catalog.MoIndexDefaultAlgo.ToString(),
+			IndexTableName: "__mo_idx_price",
+			Parts:          []string{"price", "id"},
+			TableExist:     true,
+		}
+		registerMockIndexTable(t, builder, idxDef.IndexTableName)
+		columnType := planpb.Type{Id: int32(types.T_int64)}
+		for _, filter := range filters {
+			filter.GetF().Args[0].GetCol().RelPos = bindTag
+			setIndexRangeArgumentType(filter, columnType)
+			filter.Selectivity = selectivity
+		}
+		node := &planpb.Node{
+			NodeType:    planpb.Node_TABLE_SCAN,
+			ObjRef:      &planpb.ObjectRef{SchemaName: "test", ObjName: "t"},
+			BindingTags: []int32{bindTag},
+			TableDef: &planpb.TableDef{
+				Name: "t",
+				Cols: []*planpb.ColDef{
+					{Name: "id", Typ: planpb.Type{Id: int32(types.T_int64)}},
+					{Name: "price", Typ: columnType},
+				},
+				Name2ColIndex: map[string]int32{"id": 0, "price": 1},
+				Pkey:          &planpb.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+			},
+			FilterList: filters,
+		}
+		scanID := builder.appendNode(node, ctx)
+		builder.qry.Nodes[scanID].Stats = stats
+		root := planSingleRegularIndex(t, builder, idxDef, builder.qry.Nodes[scanID],
+			map[[2]int32]int{{bindTag, 1}: 1}, map[[2]int32]*planpb.Expr{}, &Snapshot{})
+		return root.NodeType == planpb.Node_TABLE_SCAN && root.IndexScanInfo.IsIndexScan
+	}
+	smallStats := func(selectivity float64) *planpb.Stats {
+		return &planpb.Stats{TableCnt: 20_000, Outcnt: 20_000 * selectivity, Selectivity: selectivity, Cost: 20_000}
+	}
+
+	t.Run("broad less-than uses the table scan", func(t *testing.T) {
+		require.False(t, run(t, smallStats(1), 1, makeRangeFilterExpr(0, 1, "<", 20_000_050)))
+	})
+	t.Run("broad greater-or-equal uses the table scan", func(t *testing.T) {
+		require.False(t, run(t, smallStats(1), 1, makeRangeFilterExpr(0, 1, ">=", 20_000_000)))
+	})
+	t.Run("broad closed range pair uses the table scan", func(t *testing.T) {
+		require.False(t, run(t, smallStats(1), 1,
+			makeRangeFilterExpr(0, 1, ">=", 20_000_000),
+			makeRangeFilterExpr(0, 1, "<", 20_000_050)))
+	})
+	t.Run("selective range keeps the index", func(t *testing.T) {
+		require.True(t, run(t, smallStats(0.01), 0.01, makeRangeFilterExpr(0, 1, "<", 100)))
+	})
+	t.Run("default statistics keep the small-table shortcut", func(t *testing.T) {
+		require.True(t, run(t, DefaultStats(), 1, makeRangeFilterExpr(0, 1, "<", 20_000_050)))
+	})
+	t.Run("large table with broad range uses the table scan", func(t *testing.T) {
+		stats := &planpb.Stats{TableCnt: 100_000, Outcnt: 100_000, Selectivity: 1, Cost: 100_000}
+		require.False(t, run(t, stats, 1, makeRangeFilterExpr(0, 1, "<", 20_000_050)))
+	})
+}
